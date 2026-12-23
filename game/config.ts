@@ -185,6 +185,8 @@ export const gameConfig = {
     deadzone: 0.15,
     /** No input for this long → neutral. */
     inputTimeoutMs: 500,
+    /** The same over the Wi-Fi relay, where a slow moment must not stop the wrestler. */
+    relayInputTimeoutMs: 1000,
 
     dash: {
       /** Launch speed = maxSpeed × this, along the stick (or facing) direction. */

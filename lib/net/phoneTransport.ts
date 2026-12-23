@@ -8,20 +8,18 @@ import type { PlayerSeat } from "@/lib/sessions";
 import {
   EVENTS_CHANNEL,
   INPUT_CHANNEL,
-  INPUT_KEEPALIVE_MS,
-  INPUT_SEND_INTERVAL_MS,
   RELAY_ALIVE_MS,
   encodeInput,
   encodeRelayInput,
   iceServers,
   parseHostMessage,
   parseSignal,
-  type ControllerInput,
   type HostMessage,
   type LinkMode,
   type SignalPayload,
 } from "./protocol";
-import { RelaySender, openRelayStream, randomRelayKey } from "./relayClient";
+import { InputPump, type InputLink } from "./inputPump";
+import { RelaySender, RelayStream, randomRelayKey } from "./relayClient";
 
 export type PhoneLinkState = "connecting" | "open" | "reconnecting";
 
@@ -35,6 +33,14 @@ const RETRY_WHILE_RELAYING_MS = 30_000;
 /** Re-announce the relay key this often while the host is silent on the relay. */
 const RELAY_ANNOUNCE_MS = 4_000;
 const STATUS_CHECK_MS = 1_000;
+
+/** Stick updates on the direct link: one per screen frame, and tiny (6 bytes). */
+const DIRECT_GAP_MS = 16;
+const DIRECT_REPEATS = 3;
+/** On the relay each update is a web request: fast when the server is near, fewer when far. */
+const RELAY_GAP_NEAR_MS = 20;
+const RELAY_GAP_FAR_MS = 40;
+const RELAY_NEAR_RTT_MS = 60;
 
 type SignalRow = {
   id: Id<"signals">;
@@ -74,15 +80,30 @@ export class PhoneTransport {
 
   // Wi-Fi relay
   private readonly relayKey = randomRelayKey();
-  private closeRelayStream: (() => void) | null = null;
+  private relayStream = new RelayStream((_ch, data) => this.onRelayMessage(data));
   private relaySender = new RelaySender();
   private lastRelayFromHost = 0;
   private lastAnnounce = 0;
 
-  private latest: ControllerInput = { x: 0, y: 0, dash: false, brace: false };
-  private dirty = true;
+  private pump = new InputPump(() => this.inputLink());
   private seq = 0;
-  private lastSentAt = 0;
+  private readonly directLink: InputLink = {
+    gapMs: DIRECT_GAP_MS,
+    repeats: DIRECT_REPEATS,
+    send: (input) => this.input?.send(encodeInput(this.nextSeq(), input)),
+  };
+  private readonly relayLink: InputLink = {
+    gapMs: RELAY_GAP_FAR_MS,
+    repeats: 0,
+    send: (input, urgent) =>
+      this.relaySender.sendLatest(
+        `${this.relayKey}.up`,
+        "in",
+        encodeRelayInput(this.nextSeq(), input),
+        urgent,
+        () => this.pump.resend(),
+      ),
+  };
 
   private stateListeners = new Set<() => void>();
   private messageListeners = new Set<(msg: HostMessage) => void>();
@@ -97,30 +118,18 @@ export class PhoneTransport {
     this.unwatch = watch.onUpdate(onUpdate);
     onUpdate();
 
-    this.closeRelayStream = openRelayStream([`${this.relayKey}.down`], (_ch, data) =>
-      this.onRelayMessage(data),
-    );
+    this.relayStream.setChannels([`${this.relayKey}.down`]);
     this.announceRelay();
 
-    this.intervals.push(
-      window.setInterval(() => this.flushInput(), INPUT_SEND_INTERVAL_MS),
-      window.setInterval(() => this.tick(), STATUS_CHECK_MS),
-    );
+    this.intervals.push(window.setInterval(() => this.tick(), STATUS_CHECK_MS));
     this.connect();
   }
 
   // ── public API ───────────────────────────────────────────────────────────
 
-  /** Update the controller state; it is sent right away (rate-capped). */
+  /** Update the controller state: buttons go out at once, stick movement at a steady rate. */
   setInput(x: number, y: number, dash: boolean, brace: boolean): void {
-    const l = this.latest;
-    if (l.x === x && l.y === y && l.dash === dash && l.brace === brace) return;
-    l.x = x;
-    l.y = y;
-    l.dash = dash;
-    l.brace = brace;
-    this.dirty = true;
-    this.flushInput();
+    this.pump.set(x, y, dash, brace);
   }
 
   onMessage(listener: (msg: HostMessage) => void): () => void {
@@ -146,9 +155,9 @@ export class PhoneTransport {
     this.unwatch();
     for (const id of this.intervals) window.clearInterval(id);
     this.clearTimers();
+    this.pump.stop();
     this.teardown();
-    this.closeRelayStream?.();
-    this.closeRelayStream = null;
+    this.relayStream.close();
     this.stateListeners.clear();
     this.messageListeners.clear();
   }
@@ -186,6 +195,7 @@ export class PhoneTransport {
     };
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
+      this.recompute(); // a stalled direct link hands over to the relay at once
       const s = pc.connectionState;
       if (s === "failed" || s === "closed") this.scheduleReconnect();
       else if (s === "disconnected") {
@@ -199,7 +209,6 @@ export class PhoneTransport {
       if (pc !== this.pc) return;
       this.attempts = 0;
       window.clearTimeout(this.answerTimer);
-      this.dirty = true;
       this.recompute();
     };
     events.onclose = () => {
@@ -314,18 +323,23 @@ export class PhoneTransport {
 
   // ── data ─────────────────────────────────────────────────────────────────
 
-  private flushInput(): void {
-    const direct = this.input?.readyState === "open" ? this.input : null;
-    if (!direct && !this.relayAlive()) return;
-    const now = performance.now();
-    if (!this.dirty && now - this.lastSentAt < INPUT_KEEPALIVE_MS) return;
-    // Cap the send rate (the interval picks up whatever is left).
-    if (this.dirty && now - this.lastSentAt < INPUT_SEND_INTERVAL_MS * 0.5) return;
+  /** The direct link is up and actually passing packets ("disconnected" = it has stalled). */
+  private directAlive(): boolean {
+    return this.events?.readyState === "open" && this.pc?.connectionState === "connected";
+  }
+
+  private inputLink(): InputLink | null {
+    if (this.directAlive() && this.input?.readyState === "open") return this.directLink;
+    if (!this.relayAlive()) return null;
+    const rtt = this.relaySender.rttMs;
+    const near = rtt !== null && rtt < RELAY_NEAR_RTT_MS;
+    this.relayLink.gapMs = near ? RELAY_GAP_NEAR_MS : RELAY_GAP_FAR_MS;
+    return this.relayLink;
+  }
+
+  private nextSeq(): number {
     this.seq = (this.seq + 1) & 0xffff;
-    if (direct) direct.send(encodeInput(this.seq, this.latest));
-    else this.relaySender.send(`${this.relayKey}.up`, encodeRelayInput(this.seq, this.latest), "in");
-    this.lastSentAt = now;
-    this.dirty = false;
+    return this.seq;
   }
 
   private onHostMessage(data: unknown, via: LinkMode): void {
@@ -334,7 +348,7 @@ export class PhoneTransport {
     if (msg.t === "ping") {
       const pong = JSON.stringify({ t: "pong", at: msg.at });
       if (via === "direct" && this.events?.readyState === "open") this.events.send(pong);
-      else if (via === "relay") this.relaySender.send(`${this.relayKey}.up`, pong);
+      else if (via === "relay") this.relaySender.sendLatest(`${this.relayKey}.up`, "pong", pong);
       return;
     }
     for (const l of this.messageListeners) l(msg);
@@ -343,8 +357,7 @@ export class PhoneTransport {
   /** Once a second: notice a silent relay, re-announce it, refresh the state. */
   private tick(): void {
     if (this.disposed) return;
-    const direct = this.events?.readyState === "open";
-    if (!direct && !this.relayAlive() && performance.now() - this.lastAnnounce > RELAY_ANNOUNCE_MS) {
+    if (!this.directAlive() && !this.relayAlive() && performance.now() - this.lastAnnounce > RELAY_ANNOUNCE_MS) {
       // The host may have reloaded and forgotten our key.
       this.announceRelay();
     }
@@ -352,14 +365,19 @@ export class PhoneTransport {
   }
 
   private recompute(): void {
-    const direct = this.events?.readyState === "open";
-    const mode: LinkMode | null = direct ? "direct" : this.relayAlive() ? "relay" : null;
+    if (this.mode === "direct" && !this.directAlive() && this.lastRelayFromHost > 0) {
+      // The direct link just dropped. The host still listens on the relay but had no reason
+      // to use it, so do not wait to hear from it: carry on there at once.
+      this.lastRelayFromHost = performance.now();
+    }
+    const mode: LinkMode | null = this.directAlive() ? "direct" : this.relayAlive() ? "relay" : null;
     if (mode) this.everConnected = true;
     const state: PhoneLinkState = mode ? "open" : this.everConnected ? "reconnecting" : "connecting";
     if (state === this.state && mode === this.mode) return;
-    if (mode && !this.mode) this.dirty = true; // resend input on the newly opened path
+    const switched = mode !== null && mode !== this.mode;
     this.state = state;
     this.mode = mode;
+    if (switched) this.pump.resend(); // the new path starts with the current input
     for (const l of this.stateListeners) l();
   }
 }

@@ -5,13 +5,16 @@ import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { RoomStatus } from "@/convex/shared";
 import { useGame, useGameEvent, usePlayers } from "@/game/hooks";
+import { needsCooldownUpdate, type Cooldowns } from "@/lib/net/cooldowns";
 import type { HostTransport } from "@/lib/net/hostTransport";
 import { useLinkStatuses } from "@/lib/net/useHostTransport";
 import type { HostRoom } from "@/lib/sessions";
 import { useHostTouch } from "./useHostTouch";
 
-/** Cooldown updates to phones while a match is live. */
-const COOLDOWN_INTERVAL_MS = 100;
+/** How often to check whether a phone's own cooldown countdown still matches the match. */
+const COOLDOWN_CHECK_MS = 50;
+/** Repeat the cooldowns this often even when they match, in case an update got lost. */
+const COOLDOWN_RESYNC_MS = 2_000;
 
 /**
  * Keeps the host's match, the Convex room and the phones in step (rendered inside the game screen):
@@ -107,22 +110,37 @@ export function RoomBridge({
 
   useEffect(() => {
     const { dash, brace } = runtime.config.wrestler;
+    const told = new Map<string, { cooldowns: Cooldowns; at: number }>();
     const id = window.setInterval(() => {
       const live =
         runtime.phase === "countdown" || runtime.phase === "playing" || runtime.phase === "suddenDeath";
       if (!live) return;
+      const now = performance.now();
       for (const w of runtime.wrestlers) {
         const player = playerBySlot.get(w.slot);
         if (!player) continue;
+        const cooldowns: Cooldowns = {
+          dash: round2(w.dashCooldownLeft / dash.cooldownSeconds),
+          brace: round2(w.braceCooldownLeft / brace.cooldownSeconds),
+          bracing: w.bracing,
+          braceLeft: round2(w.braceTimeLeft / brace.maxHoldSeconds),
+        };
+        // The phone counts down by itself: only tell it what it cannot work out.
+        const last = told.get(player);
+        const age = last ? now - last.at : Infinity;
+        if (last && age < COOLDOWN_RESYNC_MS && !needsCooldownUpdate(last.cooldowns, age / 1000, cooldowns)) {
+          continue;
+        }
+        told.set(player, { cooldowns, at: now });
         transport.send(player, {
           t: "cd",
-          d: round2(w.dashCooldownLeft / dash.cooldownSeconds),
-          b: round2(w.braceCooldownLeft / brace.cooldownSeconds),
-          br: w.bracing,
-          bl: round2(w.braceTimeLeft / brace.maxHoldSeconds),
+          d: cooldowns.dash,
+          b: cooldowns.brace,
+          br: cooldowns.bracing,
+          bl: cooldowns.braceLeft,
         });
       }
-    }, COOLDOWN_INTERVAL_MS);
+    }, COOLDOWN_CHECK_MS);
     return () => window.clearInterval(id);
   }, [runtime, transport, playerBySlot]);
 

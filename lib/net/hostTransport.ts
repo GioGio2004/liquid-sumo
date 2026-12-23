@@ -3,9 +3,11 @@
 import type { ConvexReactClient } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { gameConfig } from "@/game/config";
 import {
   createRemoteInputState,
   createRemoteSource,
+  receiveRemoteInput,
   type RemoteInputState,
 } from "@/game/input/remote";
 import type { InputSource } from "@/game/types";
@@ -25,7 +27,7 @@ import {
   type LinkMode,
   type SignalPayload,
 } from "./protocol";
-import { RelaySender, openRelayStream } from "./relayClient";
+import { RelaySender, RelayStream } from "./relayClient";
 
 const PING_INTERVAL_MS = 2_000;
 const STATUS_CHECK_MS = 1_000;
@@ -45,7 +47,6 @@ type Peer = {
   input: RTCDataChannel | null;
   remoteSet: boolean;
   pendingIce: RTCIceCandidateInit[];
-  lastSeq: number;
 };
 
 type SignalKind = "offer" | "answer" | "ice" | "relay";
@@ -80,19 +81,26 @@ export class HostTransport {
 
   private peers = new Map<string, Peer>();
   private inputs = new Map<string, RemoteInputState>();
+  /**
+   * Newest input packet applied per player. A phone numbers its packets across both paths,
+   * so a late one from the path it just left is recognised and dropped.
+   */
+  private lastSeq = new Map<string, number>();
   private processed = new Set<string>();
   private chains = new Map<string, Promise<void>>();
   private unwatch: () => void;
   private timers: number[] = [];
   private disposed = false;
-  private scratch: ControllerInput = { x: 0, y: 0, dash: false, brace: false };
+  private scratch: ControllerInput = { x: 0, y: 0, dash: false, brace: false, dashes: 0 };
 
   // Wi-Fi relay
   private relayKeys = new Map<string, string>(); // playerId → key
   private relayPlayers = new Map<string, string>(); // key → playerId
   private relaySeen = new Map<string, number>(); // playerId → last message time
-  private relaySeq = new Map<string, number>();
-  private closeRelayStream: (() => void) | null = null;
+  private relayStream = new RelayStream((channel, data) => {
+    const playerId = this.relayPlayers.get(channel.slice(0, 32));
+    if (playerId) this.onRelayMessage(playerId, data);
+  });
   private relaySender = new RelaySender();
 
   // Status for the UI
@@ -125,16 +133,19 @@ export class HostTransport {
   }
 
   send(playerId: string, message: HostMessage): void {
-    const events = this.peers.get(playerId)?.events;
-    if (events && events.readyState === "open") {
-      events.send(JSON.stringify(message));
+    const peer = this.peers.get(playerId);
+    const key = this.relayKeys.get(playerId);
+    const data = JSON.stringify(message);
+    // A stalled direct link ("disconnected") only counts when there is no relay to use.
+    if (peer?.events?.readyState === "open" && (!key || peer.pc.connectionState === "connected")) {
+      peer.events.send(data);
       return;
     }
-    const key = this.relayKeys.get(playerId);
     if (!key) return;
-    // Cooldown updates are snapshots: only the newest one needs to go out.
-    const coalesce = message.t === "cd" ? "cd" : null;
-    this.relaySender.send(`${key}.down`, JSON.stringify(message), coalesce);
+    // Cooldowns and pings are snapshots: they must not wait behind other messages.
+    if (message.t === "cd" || message.t === "ping") {
+      this.relaySender.sendLatest(`${key}.down`, message.t, data);
+    } else this.relaySender.sendOrdered(`${key}.down`, data);
   }
 
   broadcast(message: HostMessage): void {
@@ -155,7 +166,7 @@ export class HostTransport {
       this.relaySeen.delete(id);
       relayChanged = true;
     }
-    if (relayChanged) this.restartRelayStream();
+    if (relayChanged) this.updateRelayStream();
     this.refreshStatus(true);
   }
 
@@ -175,8 +186,7 @@ export class HostTransport {
     this.unwatch();
     for (const t of this.timers) window.clearInterval(t);
     for (const id of [...this.peers.keys()]) this.closePeer(id);
-    this.closeRelayStream?.();
-    this.closeRelayStream = null;
+    this.relayStream.close();
     this.listeners.clear();
   }
 
@@ -235,9 +245,9 @@ export class HostTransport {
       input: null,
       remoteSet: false,
       pendingIce: [],
-      lastSeq: -1,
     };
     this.peers.set(playerId, peer);
+    this.lastSeq.delete(playerId);
     this.refreshStatus(true);
 
     pc.onicecandidate = (e) => {
@@ -252,7 +262,7 @@ export class HostTransport {
       if (channel.label === INPUT_CHANNEL) {
         channel.binaryType = "arraybuffer";
         peer.input = channel;
-        channel.onmessage = (m) => this.onDirectInput(playerId, peer, m.data);
+        channel.onmessage = (m) => this.onDirectInput(playerId, m.data);
       } else if (channel.label === EVENTS_CHANNEL) {
         peer.events = channel;
         channel.onopen = () => this.refreshStatus(true);
@@ -293,21 +303,20 @@ export class HostTransport {
     if (old) this.relayPlayers.delete(old);
     this.relayKeys.set(playerId, key);
     this.relayPlayers.set(key, playerId);
-    this.relaySeq.delete(playerId);
-    this.restartRelayStream();
+    // A reloaded phone counts its packets and presses from zero again.
+    this.lastSeq.delete(playerId);
+    this.inputState(playerId).dashes = -1;
+    this.updateRelayStream();
     // Say hello right away so the phone learns the relay works.
-    this.relaySender.send(`${key}.down`, JSON.stringify({ t: "ping", at: performance.now() }));
+    this.relaySender.sendOrdered(
+      `${key}.down`,
+      JSON.stringify({ t: "ping", at: performance.now() } satisfies HostMessage),
+    );
   }
 
-  private restartRelayStream(): void {
-    this.closeRelayStream?.();
-    this.closeRelayStream = null;
-    const channels = [...this.relayKeys.values()].map((k) => `${k}.up`);
-    if (channels.length === 0 || this.disposed) return;
-    this.closeRelayStream = openRelayStream(channels, (channel, data) => {
-      const playerId = this.relayPlayers.get(channel.slice(0, 32));
-      if (playerId) this.onRelayMessage(playerId, data);
-    });
+  private updateRelayStream(): void {
+    if (this.disposed) return;
+    this.relayStream.setChannels([...this.relayKeys.values()].map((k) => `${k}.up`));
   }
 
   private onRelayMessage(playerId: string, data: string): void {
@@ -321,10 +330,7 @@ export class HostTransport {
     this.relaySeen.set(playerId, performance.now());
     if (msg.t === "in") {
       const seq = decodeRelayInput(msg, this.scratch);
-      if (seq >= 0 && isNewerSeq(seq, this.relaySeq.get(playerId) ?? -1)) {
-        this.relaySeq.set(playerId, seq);
-        this.applyInput(playerId);
-      }
+      this.applyInput(playerId, seq, gameConfig.wrestler.relayInputTimeoutMs);
     } else {
       this.onPhoneMessage(playerId, data);
     }
@@ -338,22 +344,17 @@ export class HostTransport {
 
   // ── data ─────────────────────────────────────────────────────────────────
 
-  private onDirectInput(playerId: string, peer: Peer, data: unknown): void {
+  private onDirectInput(playerId: string, data: unknown): void {
     if (!(data instanceof ArrayBuffer)) return;
     const seq = decodeInput(data, this.scratch);
-    // Unordered channel: drop packets older than one already applied.
-    if (seq < 0 || !isNewerSeq(seq, peer.lastSeq)) return;
-    peer.lastSeq = seq;
-    this.applyInput(playerId);
+    this.applyInput(playerId, seq, gameConfig.wrestler.inputTimeoutMs);
   }
 
-  private applyInput(playerId: string): void {
-    const state = this.inputState(playerId);
-    state.x = this.scratch.x;
-    state.y = this.scratch.y;
-    state.dash = this.scratch.dash;
-    state.brace = this.scratch.brace;
-    state.receivedAt = performance.now();
+  /** Use the packet in `scratch`, unless it is malformed (-1) or older than one already used. */
+  private applyInput(playerId: string, seq: number, timeoutMs: number): void {
+    if (seq < 0 || !isNewerSeq(seq, this.lastSeq.get(playerId) ?? -1)) return;
+    this.lastSeq.set(playerId, seq);
+    receiveRemoteInput(this.inputState(playerId), this.scratch, performance.now(), timeoutMs);
   }
 
   private onPhoneMessage(playerId: string, data: unknown): void {
@@ -398,7 +399,7 @@ export class HostTransport {
 
   private statusOf(playerId: string): LinkStatus {
     const peer = this.peers.get(playerId);
-    const direct = peer?.events?.readyState === "open";
+    const direct = peer?.events?.readyState === "open" && peer.pc.connectionState === "connected";
     const relay = this.isRelayAlive(playerId);
     const mode: LinkMode | null = direct ? "direct" : relay ? "relay" : null;
     const connecting =

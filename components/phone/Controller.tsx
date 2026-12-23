@@ -1,14 +1,24 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent,
+} from "react";
 import type { PlayerStyle } from "@/game/config";
+import { READY, predictCooldowns, type Cooldowns } from "@/lib/net/cooldowns";
 import type { PhoneTransport } from "@/lib/net/phoneTransport";
 import type { HostMessage } from "@/lib/net/protocol";
 
 const STICK_RADIUS = 64;
 const STICK_DEADZONE = 0.08;
 
-type Cooldowns = { dash: number; brace: number; bracing: boolean; braceLeft: number };
+/** The host's last word on the cooldowns, and when it arrived (the buttons count on from there). */
+type CooldownUpdate = { cooldowns: Readonly<Cooldowns>; at: number };
 type Flash = { id: number; text: string; tone: "good" | "bad" };
 
 /**
@@ -29,15 +39,15 @@ export function Controller({
   const link = useSyncExternalStore(transport.subscribe, transport.getState, () => "connecting" as const);
   const mode = useSyncExternalStore(transport.subscribe, transport.getMode, () => null);
   const [score, setScore] = useState(0);
-  const [cooldowns, setCooldowns] = useState<Cooldowns>({ dash: 0, brace: 0, bracing: false, braceLeft: 0 });
+  const [cooldowns, setCooldowns] = useState<CooldownUpdate>({ cooldowns: READY, at: 0 });
   const [flash, setFlash] = useState<Flash | null>(null);
 
   // Current controller state; every change is pushed straight to the transport.
   const input = useRef({ x: 0, y: 0, dash: false, brace: false });
-  const push = () => {
+  const push = useCallback(() => {
     const i = input.current;
     transport.setInput(i.x, i.y, i.dash, i.brace);
-  };
+  }, [transport]);
 
   // ── host → phone events ──────────────────────────────────────────────────
   useEffect(() => {
@@ -56,7 +66,10 @@ export function Controller({
           vibrate([120, 60, 220]);
           break;
         case "cd":
-          setCooldowns({ dash: msg.d, brace: msg.b, bracing: msg.br, braceLeft: msg.bl });
+          setCooldowns({
+            cooldowns: { dash: msg.d, brace: msg.b, bracing: msg.br, braceLeft: msg.bl },
+            at: performance.now(),
+          });
           break;
         case "vibrate":
           vibrate(msg.ms);
@@ -90,6 +103,7 @@ export function Controller({
     };
     const onVisible = () => {
       if (document.visibilityState === "visible") void acquire();
+      else transport.setInput(0, 0, false, false); // switched away: do not keep walking
     };
     void acquire();
     document.addEventListener("visibilitychange", onVisible);
@@ -98,7 +112,7 @@ export function Controller({
       document.removeEventListener("visibilitychange", onVisible);
       void lock?.release().catch(() => {});
     };
-  }, []);
+  }, [transport]);
 
   // ── keyboard fallback (testing from a desktop browser) ───────────────────
   useEffect(() => {
@@ -141,18 +155,34 @@ export function Controller({
   const zone = useRef<HTMLDivElement>(null);
   const base = useRef<HTMLDivElement>(null);
   const knob = useRef<HTMLDivElement>(null);
-  const stick = useRef<{ pointer: number | null; ox: number; oy: number }>({ pointer: null, ox: 0, oy: 0 });
+  const stick = useRef<{ pointer: number | null; ox: number; oy: number; left: number; top: number }>({
+    pointer: null,
+    ox: 0,
+    oy: 0,
+    left: 0,
+    top: 0,
+  });
 
   function stickDown(e: PointerEvent<HTMLDivElement>) {
     if (stick.current.pointer !== null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = zone.current!.getBoundingClientRect();
-    stick.current = { pointer: e.pointerId, ox: e.clientX, oy: e.clientY };
-    const b = base.current!;
-    b.style.left = `${e.clientX - rect.left}px`;
-    b.style.top = `${e.clientY - rect.top}px`;
-    b.style.opacity = "1";
+    stick.current = {
+      pointer: e.pointerId,
+      ox: e.clientX,
+      oy: e.clientY,
+      left: rect.left,
+      top: rect.top,
+    };
+    placeBase();
+    base.current!.style.opacity = "1";
     knob.current!.style.transform = "translate(-50%, -50%)";
+  }
+
+  /** Put the stick's base under its current centre (a transform, so the phone never re-lays out). */
+  function placeBase() {
+    const s = stick.current;
+    base.current!.style.transform = `translate(calc(${s.ox - s.left}px - 50%), calc(${s.oy - s.top}px - 50%))`;
   }
 
   function stickMove(e: PointerEvent<HTMLDivElement>) {
@@ -164,6 +194,11 @@ export function Controller({
     if (len > STICK_RADIUS) {
       dx = (dx / len) * STICK_RADIUS;
       dy = (dy / len) * STICK_RADIUS;
+      // The base follows the thumb, so turning back answers at once instead of only after
+      // the thumb has travelled all the way back inside the ring.
+      s.ox = e.clientX - dx;
+      s.oy = e.clientY - dy;
+      placeBase();
     }
     knob.current!.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
     const mag = Math.min(len, STICK_RADIUS) / STICK_RADIUS;
@@ -188,16 +223,16 @@ export function Controller({
   }
 
   // ── buttons (held while the finger is down) ──────────────────────────────
-  function press(e: PointerEvent<HTMLButtonElement>, button: "dash" | "brace", down: boolean) {
-    if (down) e.currentTarget.setPointerCapture(e.pointerId);
-    if (input.current[button] === down) return;
-    input.current[button] = down;
-    if (down && button === "dash") vibrate(15);
-    push();
-  }
-
-  const dashReady = cooldowns.dash <= 0.001;
-  const braceReady = cooldowns.brace <= 0.001 || cooldowns.bracing;
+  const press = useCallback(
+    (e: PointerEvent<HTMLButtonElement>, button: ButtonName, down: boolean) => {
+      if (down) e.currentTarget.setPointerCapture(e.pointerId);
+      if (input.current[button] === down) return;
+      input.current[button] = down;
+      push(); // first the packet, then the buzz
+      if (down && button === "dash") vibrate(15);
+    },
+    [push],
+  );
 
   return (
     <div
@@ -254,12 +289,12 @@ export function Controller({
           </span>
           <div
             ref={base}
-            className="pointer-events-none absolute size-36 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 opacity-0 transition-opacity duration-150"
+            className="pointer-events-none absolute top-0 left-0 size-36 rounded-full border-2 opacity-0 transition-opacity duration-150 will-change-transform"
             style={{ borderColor: style.ink, background: "rgba(1,16,31,0.18)" }}
           >
             <div
               ref={knob}
-              className="absolute top-1/2 left-1/2 size-16 rounded-full shadow-lg"
+              className="absolute top-1/2 left-1/2 size-16 rounded-full shadow-lg will-change-transform"
               style={{ background: style.ink, transform: "translate(-50%, -50%)" }}
             />
           </div>
@@ -268,27 +303,23 @@ export function Controller({
         {/* right half: DASH and BRACE */}
         <div className="flex h-full w-1/2 items-center justify-center gap-5 pr-[max(env(safe-area-inset-right),16px)]">
           <CooldownButton
+            button="brace"
             label="Brace"
             hint="hold"
-            fraction={cooldowns.bracing ? 1 - cooldowns.braceLeft : cooldowns.brace}
-            ready={braceReady}
-            active={cooldowns.bracing}
+            update={cooldowns}
             className="size-24 self-end mb-[18%] text-sm"
             fill="#629CC5"
             text="#01101F"
-            onDown={(e) => press(e, "brace", true)}
-            onUp={(e) => press(e, "brace", false)}
+            onPress={press}
           />
           <CooldownButton
+            button="dash"
             label="Dash"
-            fraction={cooldowns.dash}
-            ready={dashReady}
-            active={false}
+            update={cooldowns}
             className="size-36 text-xl"
             fill="#EC2F36"
             text="#F2EAD8"
-            onDown={(e) => press(e, "dash", true)}
-            onUp={(e) => press(e, "dash", false)}
+            onPress={press}
           />
         </div>
       </div>
@@ -308,38 +339,64 @@ export function Controller({
   );
 }
 
-function CooldownButton({
+type ButtonName = "dash" | "brace";
+
+/** How much of a button the ink covers: 0 = ready, 1 = just used (or the brace hold is used up). */
+function covered(button: ButtonName, c: Readonly<Cooldowns>): number {
+  if (button === "dash") return c.dash;
+  return c.bracing ? 1 - c.braceLeft : c.brace;
+}
+
+/**
+ * A round action button with its cooldown as an ink sweep. The sweep counts down on the
+ * phone, frame by frame and outside React, so it is smooth however rarely the host writes.
+ */
+const CooldownButton = memo(function CooldownButton({
+  button,
   label,
   hint,
-  fraction,
-  ready,
-  active,
+  update,
   className,
   fill,
   text,
-  onDown,
-  onUp,
+  onPress,
 }: {
+  button: ButtonName;
   label: string;
   hint?: string;
-  /** 0 = ready, 1 = just used. Shown as an ink sweep over the button. */
-  fraction: number;
-  ready: boolean;
-  active: boolean;
+  update: CooldownUpdate;
   className: string;
   fill: string;
   text: string;
-  onDown: (e: PointerEvent<HTMLButtonElement>) => void;
-  onUp: (e: PointerEvent<HTMLButtonElement>) => void;
+  onPress: (e: PointerEvent<HTMLButtonElement>, button: ButtonName, down: boolean) => void;
 }) {
-  const sweep = Math.max(0, Math.min(1, fraction)) * 360;
+  const sweep = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    let frame = 0;
+    const draw = () => {
+      const now = predictCooldowns(update.cooldowns, (performance.now() - update.at) / 1000);
+      const part = covered(button, now);
+      sweep.current!.style.background =
+        part > 0.001
+          ? `conic-gradient(rgba(1,16,31,0.55) ${(part * 360).toFixed(1)}deg, transparent 0deg)`
+          : "none";
+      const moving = button === "brace" && now.bracing ? now.braceLeft > 0 : part > 0.001;
+      if (moving) frame = requestAnimationFrame(draw);
+    };
+    draw();
+    return () => cancelAnimationFrame(frame);
+  }, [button, update]);
+
+  const active = button === "brace" && update.cooldowns.bracing;
+  const down = (e: PointerEvent<HTMLButtonElement>) => onPress(e, button, true);
+  const up = (e: PointerEvent<HTMLButtonElement>) => onPress(e, button, false);
   return (
     <button
       type="button"
-      onPointerDown={onDown}
-      onPointerUp={onUp}
-      onPointerCancel={onUp}
-      onLostPointerCapture={onUp}
+      onPointerDown={down}
+      onPointerUp={up}
+      onPointerCancel={up}
+      onLostPointerCapture={up}
       className={`relative grid shrink-0 touch-none place-items-center overflow-hidden rounded-full border-2 font-medium tracking-[0.18em] uppercase shadow-[0_10px_30px_-10px_rgba(1,16,31,0.7)] transition-transform duration-100 active:scale-95 ${className}`}
       style={{
         background: fill,
@@ -348,20 +405,14 @@ function CooldownButton({
         boxShadow: active ? `0 0 0 6px rgba(242,234,216,0.45)` : undefined,
       }}
     >
-      {!ready && (
-        <span
-          aria-hidden
-          className="absolute inset-0"
-          style={{ background: `conic-gradient(rgba(1,16,31,0.55) ${sweep}deg, transparent 0deg)` }}
-        />
-      )}
+      <span ref={sweep} aria-hidden className="absolute inset-0" />
       <span className="relative flex flex-col items-center leading-tight">
         {label}
         {hint && <span className="text-[0.6rem] tracking-[0.2em] opacity-70">{hint}</span>}
       </span>
     </button>
   );
-}
+});
 
 function vibrate(pattern: number | number[]): void {
   try {

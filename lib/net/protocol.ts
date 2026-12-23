@@ -1,42 +1,46 @@
 // Wire format between a phone and the host screen.
 //
 // Two WebRTC data channels per phone:
-//   "input"  — unordered, no retransmits: the latest stick + buttons, as 5 bytes.
+//   "input"  — unordered, no retransmits: the latest stick + buttons, as 6 bytes.
 //   "events" — reliable, ordered JSON: host → phone game events, plus ping/pong.
 
 export const INPUT_CHANNEL = "input";
 export const EVENTS_CHANNEL = "events";
 
-/** Phones send input on change, at most this often… */
-export const INPUT_SEND_INTERVAL_MS = 33;
-/** …and at least this often, as a keep-alive. */
-export const INPUT_KEEPALIVE_MS = 250;
-
-export type ControllerInput = { x: number; y: number; dash: boolean; brace: boolean };
+export type ControllerInput = {
+  x: number;
+  y: number;
+  dash: boolean;
+  brace: boolean;
+  /** Running count of DASH presses (0-255), so a very short tap is never missed. */
+  dashes: number;
+};
 
 const FLAG_DASH = 1;
 const FLAG_BRACE = 2;
 
-/** [seq u16][x i8][y i8][flags u8] — x/y scaled to ±127. */
+/** [seq u16][x i8][y i8][flags u8][dashes u8] — x/y scaled to ±127. */
 export function encodeInput(seq: number, input: ControllerInput): ArrayBuffer {
-  const buffer = new ArrayBuffer(5);
+  const buffer = new ArrayBuffer(6);
   const view = new DataView(buffer);
   view.setUint16(0, seq & 0xffff);
   view.setInt8(2, Math.round(clampUnit(input.x) * 127));
   view.setInt8(3, Math.round(clampUnit(input.y) * 127));
   view.setUint8(4, (input.dash ? FLAG_DASH : 0) | (input.brace ? FLAG_BRACE : 0));
+  view.setUint8(5, input.dashes & 0xff);
   return buffer;
 }
 
 /** Decode into `out`. Returns the sequence number, or -1 for a malformed packet. */
 export function decodeInput(data: ArrayBuffer, out: ControllerInput): number {
-  if (data.byteLength < 5) return -1;
+  if (data.byteLength < 6) return -1;
   const view = new DataView(data);
   out.x = view.getInt8(2) / 127;
   out.y = view.getInt8(3) / 127;
   const flags = view.getUint8(4);
   out.dash = (flags & FLAG_DASH) !== 0;
   out.brace = (flags & FLAG_BRACE) !== 0;
+  out.dashes = view.getUint8(5);
   return view.getUint16(0);
 }
 
@@ -60,7 +64,10 @@ export type HostMessage =
   | { t: "scored"; victim: string }
   /** You were knocked out (by `by`, or fell off when null). */
   | { t: "ko"; by: string | null }
-  /** Cooldowns as fractions still to wait (0 = ready). `br` = currently bracing, `bl` = brace hold left. */
+  /**
+   * Cooldowns as fractions still to wait (0 = ready). `br` = currently bracing, `bl` = brace
+   * hold left. Sent when something changes; the phone counts down by itself (see cooldowns.ts).
+   */
   | { t: "cd"; d: number; b: number; br: boolean; bl: number }
   | { t: "vibrate"; ms: number }
   | { t: "ping"; at: number };
@@ -74,24 +81,41 @@ export type LinkMode = "direct" | "relay";
 /** A host message counts as "relay alive" for this long. */
 export const RELAY_ALIVE_MS = 6_000;
 
-/** Input over the relay: JSON instead of the 5-byte packet (the relay speaks text). */
-export type RelayInput = { t: "in"; s: number; x: number; y: number; f: number };
+/** Input over the relay: JSON instead of the 6-byte packet (the relay speaks text). */
+export type RelayInput = { t: "in"; s: number; x: number; y: number; f: number; n: number };
 
 export function encodeRelayInput(seq: number, input: ControllerInput): string {
   const r = (v: number) => Math.round(clampUnit(v) * 127) / 127;
-  const f = (input.dash ? FLAG_DASH : 0) | (input.brace ? FLAG_BRACE : 0);
-  return JSON.stringify({ t: "in", s: seq & 0xffff, x: r(input.x), y: r(input.y), f } satisfies RelayInput);
+  return JSON.stringify({
+    t: "in",
+    s: seq & 0xffff,
+    x: r(input.x),
+    y: r(input.y),
+    f: (input.dash ? FLAG_DASH : 0) | (input.brace ? FLAG_BRACE : 0),
+    n: input.dashes & 0xff,
+  } satisfies RelayInput);
 }
 
 /** Decode relay input into `out`; returns the sequence number or -1. */
-export function decodeRelayInput(msg: { t?: unknown; s?: unknown; x?: unknown; y?: unknown; f?: unknown }, out: ControllerInput): number {
-  if (msg.t !== "in" || typeof msg.s !== "number" || typeof msg.x !== "number" || typeof msg.y !== "number" || typeof msg.f !== "number") {
+export function decodeRelayInput(
+  msg: { [key in keyof RelayInput]?: unknown },
+  out: ControllerInput,
+): number {
+  if (
+    msg.t !== "in" ||
+    typeof msg.s !== "number" ||
+    typeof msg.x !== "number" ||
+    typeof msg.y !== "number" ||
+    typeof msg.f !== "number" ||
+    typeof msg.n !== "number"
+  ) {
     return -1;
   }
   out.x = clampUnit(msg.x);
   out.y = clampUnit(msg.y);
   out.dash = (msg.f & FLAG_DASH) !== 0;
   out.brace = (msg.f & FLAG_BRACE) !== 0;
+  out.dashes = msg.n & 0xff;
   return msg.s & 0xffff;
 }
 
