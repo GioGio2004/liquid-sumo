@@ -4,6 +4,8 @@ import { useEffect, useMemo, type JSX } from "react";
 import { useFrame } from "@react-three/fiber";
 import { useGameEvent, useGameSettings, usePlayers, useRuntime } from "../../hooks";
 import type { WrestlerRuntime } from "../../types";
+import { useGameTextures } from "../useGameTextures";
+import type { LiquidTextures } from "./liquidMaterial";
 import { WrestlerRig } from "./wrestlerRig";
 
 /** Longest frame the animation will simulate in one go (matches the physics clamp). */
@@ -15,21 +17,29 @@ const MAX_FRAME_SECONDS = 0.1;
  *
  * Purely visual: positions and states are read from the WrestlerRuntime records the
  * physics layer writes; nothing here touches Rapier.
- * Render inside the <Canvas>, under <GameProvider>.
+ * Render inside the <Canvas>, under <GameProvider> and a <Suspense> boundary (it loads
+ * its textures).
  */
 export function Wrestlers(): JSX.Element {
   const players = usePlayers();
+  const { rippleDetail, clothDetail, clayColor } = useGameTextures();
+  const textures = useMemo(
+    () => ({ ripple: rippleDetail, cloth: clothDetail, clay: clayColor }),
+    [rippleDetail, clothDetail, clayColor],
+  );
   return (
     <group name="wrestlers">
       {players.map((wrestler) => (
         // Keyed by slot: a slot keeps its GPU resources when the roster is edited.
-        <WrestlerView key={wrestler.slot} wrestler={wrestler} />
+        <WrestlerView key={wrestler.slot} wrestler={wrestler} textures={textures} />
       ))}
     </group>
   );
 }
 
-function WrestlerView({ wrestler }: { wrestler: WrestlerRuntime }): JSX.Element {
+type WrestlerViewProps = { wrestler: WrestlerRuntime; textures: LiquidTextures };
+
+function WrestlerView({ wrestler, textures }: WrestlerViewProps): JSX.Element {
   const runtime = useRuntime();
   const { quality, reduceMotion } = useGameSettings();
   const { slot, style, name } = wrestler;
@@ -39,8 +49,8 @@ function WrestlerView({ wrestler }: { wrestler: WrestlerRuntime }): JSX.Element 
   // One rig per slot and quality setting. The style object of a slot is stable
   // (PLAYER_STYLES[slot]), so replacing the roster does not rebuild anything.
   const rig = useMemo(
-    () => new WrestlerRig(style, slot, { segments, shadows }),
-    [style, slot, segments, shadows],
+    () => new WrestlerRig(style, slot, { segments, shadows, textures }),
+    [style, slot, segments, shadows, textures],
   );
   // three's dispose() only frees GPU memory, so StrictMode's effect replay is safe:
   // the same rig simply re-uploads on its next render.

@@ -4,12 +4,14 @@
 //   - the ring in the player colour with an ink outline (readable on any floor),
 //   - a bead on the ring pointing where the wrestler faces,
 //   - a ring pulse while bracing,
-//   - an optional soft blob shadow (when real shadows are off).
+//   - an optional soft blob shadow (when real shadows are off),
+//   - the light that came through the liquid: a coloured, shimmering patch in the shadow.
 // Nothing is drawn beyond the island's current edge.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import * as THREE from "three";
 import { PALETTE, type PlayerStyle } from "../../config";
+import { KEY_DIRECTION } from "../backdrop/lighting";
 
 /** Half the side of the quad, world units. Must contain the largest brace pulse. */
 const HALF_SIZE = 1.8;
@@ -31,6 +33,12 @@ type MarkerUniforms = {
   /** Blob shadow opacity (0 disables it). */
   uShadow: THREE.IUniform<number>;
   uShadowRadius: THREE.IUniform<number>;
+  /** Colour and strength of the light focused through the body. */
+  uCausticColor: THREE.IUniform<THREE.Color>;
+  uCaustic: THREE.IUniform<number>;
+  /** Where that light lands: from the body's foot, away from the key light. */
+  uCausticAt: THREE.IUniform<THREE.Vector2>;
+  uTime: THREE.IUniform<number>;
   /** Current walkable radius: the marker is clipped at the island's edge. */
   uArenaRadius: THREE.IUniform<number>;
 };
@@ -55,6 +63,10 @@ uniform float uPulse;
 uniform float uShadow;
 uniform float uShadowRadius;
 uniform float uArenaRadius;
+uniform vec3 uCausticColor;
+uniform float uCaustic;
+uniform vec2 uCausticAt;
+uniform float uTime;
 varying vec2 vWorldXZ;
 
 const float RING_RADIUS = 0.76;
@@ -90,10 +102,23 @@ void main() {
 	float shadowFall = 1.0 - smoothstep( 0.0, uShadowRadius, d );
 	float shadowAlpha = uShadow * shadowFall * shadowFall;
 
-	// Composite back to front: shadow / outline (both ink), then the colour.
+	// Focused light: an oval stretched away from the key light, full of moving threads.
+	vec2 q = p - uCausticAt;
+	vec2 away = normalize( uCausticAt );
+	float along = dot( q, away );
+	float across = dot( q, vec2( - away.y, away.x ) );
+	float pool = exp( - ( along * along * 3.0 + across * across * 7.0 ) );
+	vec2 s = q * 9.0 + vec2( sin( q.y * 8.0 + uTime * 1.3 ), sin( q.x * 7.0 - uTime * 1.1 ) );
+	float threads = 1.0 - abs( sin( s.x + uTime * 0.6 ) * sin( s.y - uTime * 0.5 ) );
+	threads *= threads * threads;
+	float light = uCaustic * pool * ( 0.42 + 0.58 * threads );
+
+	// Composite back to front: shadow / outline (both ink), focused light, the colour.
 	float under = max( inkAlpha, shadowAlpha );
-	float alpha = colorAlpha + under * ( 1.0 - colorAlpha );
-	vec3 color = ( uColor * colorAlpha + uInk * under * ( 1.0 - colorAlpha ) ) / max( alpha, 1e-4 );
+	float lit = light + under * ( 1.0 - light );
+	float alpha = colorAlpha + lit * ( 1.0 - colorAlpha );
+	vec3 color = ( uColor * colorAlpha
+		+ ( uCausticColor * light + uInk * under * ( 1.0 - light ) ) * ( 1.0 - colorAlpha ) ) / max( alpha, 1e-4 );
 
 	// Nothing floats past the edge of the island.
 	alpha *= 1.0 - smoothstep( uArenaRadius - 0.05, uArenaRadius + 0.01, length( vWorldXZ ) );
@@ -120,6 +145,10 @@ export class GroundMarker {
       uPulse: { value: -1 },
       uShadow: { value: 0 },
       uShadowRadius: { value: 0.7 },
+      uCausticColor: { value: new THREE.Color(style.glow) },
+      uCaustic: { value: 0 },
+      uCausticAt: { value: new THREE.Vector2(-KEY_DIRECTION[0], -KEY_DIRECTION[2]) },
+      uTime: { value: 0 },
       uArenaRadius: { value: 6 },
     };
     const material = new THREE.ShaderMaterial({
@@ -147,6 +176,7 @@ export class GroundMarker {
   /**
    * Place and style the marker for this frame. `alpha` 0 hides the ring (the blob
    * shadow has its own `shadow` opacity). `pulse` is 0..1, or negative for none.
+   * `caustic` is the strength of the light focused through the body, `time` its clock.
    */
   set(
     x: number,
@@ -158,6 +188,8 @@ export class GroundMarker {
     shadow: number,
     shadowRadius: number,
     arenaRadius: number,
+    caustic: number,
+    time: number,
   ): void {
     const visible = alpha > 0.004 || shadow > 0.004;
     this.mesh.visible = visible;
@@ -172,6 +204,8 @@ export class GroundMarker {
     u.uShadow.value = shadow;
     u.uShadowRadius.value = shadowRadius;
     u.uArenaRadius.value = arenaRadius;
+    u.uCaustic.value = caustic;
+    u.uTime.value = time;
   }
 
   hide(): void {

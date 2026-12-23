@@ -26,12 +26,14 @@ import {
   type Pose,
 } from "./deform";
 import { GroundMarker } from "./groundMarker";
-import { createLiquid, type Liquid } from "./liquidMaterial";
+import { createLiquid, type Liquid, type LiquidTextures } from "./liquidMaterial";
 import { NameTag } from "./nameTag";
 
 export type WrestlerRigOptions = {
   /** Width segments of the body (the quality preset's `sphereSegments`). */
   segments: number;
+  /** Surface textures, shared by all wrestlers (not owned by the rig). */
+  textures: LiquidTextures;
   /** Real shadow maps are on: cast them. Otherwise draw a cheap blob shadow. */
   shadows: boolean;
 };
@@ -45,6 +47,8 @@ const TAG_REFERENCE_DISTANCE = 15;
 /** The ring keeps this much opacity high in the air, to show where the drop will land. */
 const MARKER_AIR_ALPHA = 0.3;
 const BLOB_SHADOW_ALPHA = 0.36;
+/** Strength of the coloured light the body focuses onto the clay while it stands there. */
+const CAUSTIC_ALPHA = 0.9;
 
 export class WrestlerRig {
   /** Mount this (e.g. `<primitive object={rig.root} />`). */
@@ -66,7 +70,7 @@ export class WrestlerRig {
   constructor(style: PlayerStyle, slot: number, options: WrestlerRigOptions) {
     this.blobShadow = !options.shadows;
     this.pose = createPose(slot + 1);
-    this.liquid = createLiquid(style, (slot + 1) * 3.71);
+    this.liquid = createLiquid(style, (slot + 1) * 3.71, options.textures);
 
     const geometry = buildCharacterGeometry(style, options.segments);
     this.topRest = geometry.boundingBox ? geometry.boundingBox.max.y : 1;
@@ -175,6 +179,12 @@ export class WrestlerRig {
     u.uSway.value.set(pose.swayLocalX, pose.swayLocalZ);
     u.uDeform.value.fromArray(pose.deform);
     u.uShift.value = pose.shift;
+    u.uBelly.value.fromArray(pose.belly);
+    u.uRipple.value.fromArray(pose.ripple);
+    u.uRippleAge.value = pose.rippleAge;
+    u.uHeading.value.set(Math.sin(pose.facing), Math.cos(pose.facing));
+    u.uCentre.value.set(w.x, w.y, w.z);
+    u.uArena.value = runtime.arenaRadius;
     u.uRim.value = pose.rim;
     u.uBeltGlow.value = pose.beltGlow;
     u.uFlash.value = pose.flash;
@@ -203,6 +213,8 @@ export class WrestlerRig {
       shadowAlpha,
       shadowRadius,
       runtime.arenaRadius,
+      CAUSTIC_ALPHA * sunk * (1 - smoothstep(0.02, 0.9, lift)),
+      pose.time,
     );
 
     // ── name tag ────────────────────────────────────────────────────────────

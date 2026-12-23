@@ -50,11 +50,12 @@ describe("liquid shader patches (against the installed three.js shaders)", () =>
       "vec4 diffuseColor = vec4( diffuse, opacity );",
       "float lqBody =",
       "float roughnessFactor = roughness;",
-      "roughnessFactor = mix( roughnessFactor, 0.62, lqCloth );",
+      "roughnessFactor = mix( roughnessFactor, 0.88, lqCloth );",
       "vec3 normal = normalize( vNormal );",
       "float lqFresnel =",
       "material.clearcoat = saturate( material.clearcoat );",
-      "material.clearcoat *= 1.0 - 0.85 * lqCloth;",
+      "material.clearcoat *= lqBody + lqEye;",
+      "reflectedLight.indirectDiffuse *= lqAo;",
       "vec3 outgoingLight =",
       "diffuseColor.a = mix( diffuseColor.a, 1.0",
       "gl_FragColor = vec4( outgoingLight, diffuseColor.a );",
@@ -69,6 +70,8 @@ describe("liquid shader patches (against the installed three.js shaders)", () =>
     for (const source of [vs, fs]) {
       expect(source).toContain("varying float vLqPart;");
       expect(source).toContain("varying vec3 vLqPos;");
+      expect(source).toContain("varying vec3 vLqWorld;");
+      expect(source).toContain("varying vec2 vLqBake;");
     }
     expect(fs).toContain("varying vec3 vViewPosition;");
   });
@@ -83,14 +86,18 @@ describe("liquid shader patches (against the installed three.js shaders)", () =>
     const vs = resolveIncludes(shader.vertexShader);
     const fs = resolveIncludes(shader.fragmentShader);
     const declared = (source: string) =>
-      Array.from(source.matchAll(/^\s*uniform\s+\w+\s+(u[A-Z]\w*)\s*;/gm), (m) => m[1]);
+      Array.from(source.matchAll(/^\s*uniform\s+\w+\s+([ut][A-Z]\w*)\s*;/gm), (m) => m[1]);
     const mine = new Set(Object.keys(liquid.uniforms));
     // Each custom uniform declared in GLSL has a value on the JS side…
     for (const name of [...declared(vs), ...declared(fs)]) expect(mine.has(name), name).toBe(true);
-    // …each JS uniform is declared exactly once in the stage(s) that use it…
+    // …each JS uniform is declared exactly once in the stage(s) that use it, and used there…
     for (const name of mine) {
-      const total = [...declared(vs), ...declared(fs)].filter((n) => n === name).length;
-      expect(total, name).toBe(1);
+      const stages = [vs, fs].filter((source) => declared(source).includes(name));
+      expect(stages.length, name).toBeGreaterThan(0);
+      for (const source of stages) {
+        expect(declared(source).filter((n) => n === name), name).toHaveLength(1);
+        expect(source.match(new RegExp(`\\b${name}\\b`, "g"))!.length, name).toBeGreaterThan(1);
+      }
     }
     // …and none collides with a built-in uniform of the physical material.
     const builtIn = THREE.ShaderLib.physical.uniforms;

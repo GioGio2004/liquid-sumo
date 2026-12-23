@@ -76,6 +76,43 @@ describe("DirtTilesRig", () => {
     rig.dispose();
   });
 
+  it("remembers every tile's resting place, so the clay falls with the tile", () => {
+    const rig = new DirtTilesRig();
+    const { geometry } = rig.mesh;
+    const rows = ["aRestX", "aRestY", "aRestZ"].map((name) => geometry.getAttribute(name));
+    const edge = geometry.getAttribute("aEdge");
+    const position = geometry.getAttribute("position");
+    const local = new THREE.Vector3();
+    const placed = new THREE.Vector3();
+    const m = new THREE.Matrix4();
+    const rest = (i: number) =>
+      rows.map((r) => r.getX(i) * local.x + r.getY(i) * local.y + r.getZ(i) * local.z + r.getW(i));
+
+    for (let i = 0; i < rig.mesh.count; i++) {
+      rig.mesh.getMatrixAt(i, m);
+      for (let k = 0; k < position.count; k++) {
+        local.fromBufferAttribute(position, k);
+        placed.copy(local).applyMatrix4(m);
+        const [x, y, z] = rest(i);
+        expect(Math.hypot(x - placed.x, y - placed.y, z - placed.z)).toBeLessThan(1e-4);
+        // …and lies inside its tile's outline (inner, outer, middle angle, half width).
+        const radius = Math.hypot(x, z);
+        expect(radius).toBeGreaterThan(edge.getX(i) - 0.05);
+        expect(radius).toBeLessThan(edge.getY(i) + 1e-4);
+        const turn = Math.atan2(x, z) - edge.getZ(i);
+        const off = Math.abs(turn - 2 * Math.PI * Math.round(turn / (2 * Math.PI)));
+        expect(off).toBeLessThan(edge.getW(i) + 1e-4);
+      }
+    }
+
+    // Falling moves the tile, not its place in the texture.
+    const before = rows.map((r) => Array.from(r.array));
+    rig.crumble(firstStep.radius);
+    settle(rig, 0.4);
+    expect(rows.map((r) => Array.from(r.array))).toEqual(before);
+    rig.dispose();
+  });
+
   it("can start from an already shrunken island", () => {
     const rig = new DirtTilesRig();
     rig.syncTo(secondStep.radius);
@@ -172,6 +209,9 @@ describe("RopeRingRig", () => {
       expect(bale.attributes.normal.count).toBe(count);
       expect(bale.attributes.color.count).toBe(count);
       expect(bale.attributes.uv).toBeUndefined();
+      // Straw (0) and bindings (1) wind different ways.
+      expect(bale.attributes.aWrap.count).toBe(count);
+      expect(new Set(bale.attributes.aWrap.array)).toEqual(new Set([0, 1]));
       bale.computeBoundingBox();
       const box = bale.boundingBox!;
       // Lies along X, about as long as asked, a little fatter than the bare radius.

@@ -3,6 +3,8 @@
 import { useEffect, useMemo, type JSX } from "react";
 import { useFrame } from "@react-three/fiber";
 import { useGameEvent, useGameSettings, useRuntime } from "../../hooks";
+import { gameConfig } from "../../config";
+import { useGameTextures } from "../useGameTextures";
 import { DirtTilesRig } from "./tilesRig";
 
 /** Longest frame the crumble animation will advance in one go (matches the physics clamp). */
@@ -20,7 +22,11 @@ export function DirtTiles(): JSX.Element {
   const runtime = useRuntime();
   const { reduceMotion } = useGameSettings();
 
-  const rig = useMemo(() => new DirtTilesRig(), []);
+  const { clayColor, clayDetail } = useGameTextures();
+  const rig = useMemo(
+    () => new DirtTilesRig(gameConfig.arena, { color: clayColor, detail: clayDetail }),
+    [clayColor, clayDetail],
+  );
   // dispose() only frees GPU memory, so StrictMode replaying this effect is safe:
   // the same rig simply re-uploads on its next render.
   useEffect(() => () => rig.dispose(), [rig]);

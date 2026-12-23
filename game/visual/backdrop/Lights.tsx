@@ -13,8 +13,8 @@ import { BACKDROP_COLORS } from "./palette";
 
 /** Warm key: the one light that models the wrestlers and casts their shadows. */
 const KEY_INTENSITY = 2.5;
-/** Cool sky/ground fill: keeps shaded sides readable and colourful instead of black. */
-const FILL_INTENSITY = 0.95;
+/** Cool sky/ground fill, on top of the environment map (see Reflections.tsx). */
+const FILL_INTENSITY = 0.6;
 /** Weak cool back light: a thin edge on the side facing away from the key. */
 const RIM_INTENSITY = 0.6;
 

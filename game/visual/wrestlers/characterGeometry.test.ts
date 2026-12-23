@@ -141,6 +141,47 @@ describe("buildCharacterGeometry", () => {
     }
   });
 
+  it("bakes occlusion, liquid depth and hair strands the shader can rely on", () => {
+    for (const style of PLAYER_STYLES) {
+      const geometry = buildCharacterGeometry(style, 48);
+      const position = geometry.getAttribute("position");
+      const parts = geometry.getAttribute("aPart");
+      const bake = geometry.getAttribute("aBake");
+      expect(bake.count).toBe(position.count);
+
+      const strands: number[] = [];
+      let openBelly = 0;
+      let foot = 1;
+      for (let i = 0; i < bake.count; i++) {
+        const [occlusion, depth, jiggle] = [bake.getX(i), bake.getY(i), bake.getZ(i)];
+        expect(Number.isFinite(occlusion + depth + jiggle)).toBe(true);
+        expect(occlusion).toBeGreaterThanOrEqual(0);
+        expect(occlusion).toBeLessThanOrEqual(1);
+        expect(jiggle).toBeGreaterThanOrEqual(0);
+        expect(jiggle).toBeLessThanOrEqual(1);
+        const y = position.getY(i);
+        if (parts.getX(i) === PART.body) {
+          expect(depth).toBeGreaterThan(0);
+          expect(depth).toBeLessThanOrEqual(1);
+          if (y > 0.12 && y < 0.2) openBelly = Math.max(openBelly, occlusion);
+          if (y < -BODY_RADIUS + 0.005) foot = Math.min(foot, occlusion);
+          // The foot stays planted and the face stays still.
+          if (y < -BODY_RADIUS + 0.005 || y > 0.45) expect(jiggle).toBeLessThan(0.02);
+        } else if (parts.getX(i) === PART.hair) {
+          strands.push(depth);
+        } else {
+          expect(depth).toBe(0);
+        }
+      }
+      // Light reaches the open belly but not the spot the wrestler stands on.
+      expect(openBelly).toBeGreaterThan(0.9);
+      expect(foot).toBeLessThan(0.4);
+      // The comb texture runs across the whole topknot.
+      expect(Math.max(...strands) - Math.min(...strands)).toBeGreaterThan(3);
+      geometry.dispose();
+    }
+  });
+
   it("gives each topknot a clearly different silhouette", () => {
     const size = (topknot: TopknotStyle) => {
       const geometry = buildCharacterGeometry({ topknot, beltPattern: "plain" }, 32);

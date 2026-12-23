@@ -6,13 +6,15 @@
 // Everything is merged into one geometry on purpose: the body shader deforms
 // positions in character space, so the belt and the topknot squash, stretch and
 // wobble with the body for free, and a wrestler costs a single draw call.
-// A per-vertex `aPart` attribute tells the fragment shader which colour to use.
+// A per-vertex `aPart` attribute tells the fragment shader which material to use, and
+// `aBake` holds what the liquid look needs to know about the shape (see bakeShape).
 // ─────────────────────────────────────────────────────────────────────────────
 
 import * as THREE from "three";
 import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import type { BeltPattern, PlayerStyle, TopknotStyle } from "../../config";
 import { BODY_RADIUS } from "./deform";
+import { clamp } from "../../math";
 
 /** Values of the `aPart` vertex attribute. The shader relies on this order. */
 export const PART = {
@@ -70,10 +72,23 @@ function thetaAtHeight(y: number): number {
 
 // ── mesh builder ─────────────────────────────────────────────────────────────
 
+/** Which strand of hair a point lies on, in repeats of the comb texture (local space + v). */
+type Strand = (x: number, y: number, z: number, v: number) => number;
+
+/** Repeats of the comb texture across a topknot. */
+const COMB_REPEATS = 6;
+
+/** Combed over a round bun from front to back: strands are circles of constant x. */
+const overBun: Strand = (x) => (Math.asin(clamp(x, -1, 1)) / Math.PI) * COMB_REPEATS;
+/** Along a torus: strands run round the ring, side by side across the tube. */
+const alongRing: Strand = (_x, _y, _z, v) => v * COMB_REPEATS;
+
 class MeshBuilder {
   readonly positions: number[] = [];
   readonly normals: number[] = [];
   readonly parts: number[] = [];
+  /** Hair only (0 elsewhere): see `Strand`. */
+  readonly strands: number[] = [];
   readonly indices: number[] = [];
 
   get vertexCount(): number {
@@ -101,6 +116,7 @@ class MeshBuilder {
         this.positions.push(rho * s, y, rho * c);
         this.normals.push(nRho * s, nY, nRho * c);
         this.parts.push(part);
+        this.strands.push(0);
       }
     }
     for (let i = 0; i < rows - 1; i++) {
@@ -118,15 +134,18 @@ class MeshBuilder {
   }
 
   /** Append an indexed geometry transformed by `matrix` (which must not mirror). */
-  add(geometry: THREE.BufferGeometry, matrix: THREE.Matrix4, part: Part): void {
+  add(geometry: THREE.BufferGeometry, matrix: THREE.Matrix4, part: Part, strand?: Strand): void {
     const position = geometry.getAttribute("position");
     const normal = geometry.getAttribute("normal");
+    const uv = geometry.getAttribute("uv");
     const index = geometry.getIndex();
     if (!index) throw new Error("character geometry: parts must be indexed");
     const base = this.vertexCount;
     _normalMatrix.getNormalMatrix(matrix);
     for (let i = 0; i < position.count; i++) {
-      _v.fromBufferAttribute(position, i).applyMatrix4(matrix);
+      _v.fromBufferAttribute(position, i);
+      this.strands.push(strand ? strand(_v.x, _v.y, _v.z, uv ? uv.getY(i) : 0) : 0);
+      _v.applyMatrix4(matrix);
       this.positions.push(_v.x, _v.y, _v.z);
       _v.fromBufferAttribute(normal, i).applyMatrix3(_normalMatrix).normalize();
       this.normals.push(_v.x, _v.y, _v.z);
@@ -136,12 +155,13 @@ class MeshBuilder {
     geometry.dispose();
   }
 
-  build(): THREE.BufferGeometry {
+  build(bake: Float32Array): THREE.BufferGeometry {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(this.positions, 3));
     geometry.setAttribute("normal", new THREE.Float32BufferAttribute(this.normals, 3));
     geometry.setAttribute("aPart", new THREE.Float32BufferAttribute(this.parts, 1));
     geometry.setIndex(this.indices);
+    geometry.setAttribute("aBake", new THREE.Float32BufferAttribute(bake, 3));
     geometry.computeBoundingBox();
     geometry.computeBoundingSphere();
     return geometry;
@@ -346,6 +366,12 @@ function addBelt(builder: MeshBuilder, pattern: BeltPattern, segments: number): 
 
 // ── topknot ──────────────────────────────────────────────────────────────────
 
+const fanWidth = (t: number): number => 0.1 + 0.34 * t * t * (3 - 2 * t);
+const FAN_LENGTH = 0.44;
+/** Strands spread from the root of the fan to its tip. */
+const acrossFan: Strand = (x, y) =>
+  (x / fanWidth(clamp(y / FAN_LENGTH, 0, 1))) * 0.5 * COMB_REPEATS;
+
 /**
  * Ginkgo-leaf fan (oicho): narrow at the root, flaring wide towards a rounded tip,
  * gently cupped. Built upright in the XY plane with its root at the origin, thin along Z.
@@ -362,9 +388,9 @@ function fanGeometry(detail: number): THREE.BufferGeometry {
     _v.fromBufferAttribute(position, i);
     const t = (_v.y + 1) * 0.5; // 0 at the root, 1 at the tip
     const flare = t * t * (3 - 2 * t);
-    const x = _v.x * (0.1 + 0.34 * flare);
+    const x = _v.x * fanWidth(t);
     // Cupping (the edges curl towards +Z) keeps it from ever being seen as a mere line.
-    position.setXYZ(i, x, t * 0.44, _v.z * (0.08 - 0.03 * flare) + 0.9 * x * x);
+    position.setXYZ(i, x, t * FAN_LENGTH, _v.z * (0.08 - 0.03 * flare) + 0.9 * x * x);
   }
   fan.computeVertexNormals();
   return fan;
@@ -375,7 +401,7 @@ function addTopknot(builder: MeshBuilder, style: TopknotStyle, segments: number)
   switch (style) {
     case "bun": {
       // Classic chonmage: one round bun sitting on the crown, tied with a cord.
-      builder.add(ball(detail), trs(0, HEAD_TOP_Y + 0.105, -0.02, 0, 0, 0, 0.165, 0.15, 0.165), PART.hair);
+      builder.add(ball(detail), trs(0, HEAD_TOP_Y + 0.105, -0.02, 0, 0, 0, 0.165, 0.15, 0.165), PART.hair, overBun);
       const cord = new THREE.TorusGeometry(0.095, 0.034, 8, Math.max(16, detail));
       builder.add(cord, aim(0, HEAD_TOP_Y - 0.005, -0.01, 0, 1, 0), PART.accent);
       break;
@@ -384,7 +410,7 @@ function addTopknot(builder: MeshBuilder, style: TopknotStyle, segments: number)
       // Oicho: a wide flat fan laid back over the crown, rising towards the rear. Nearly
       // horizontal on purpose: the game camera looks down, so the leaf shows its full
       // face from every side instead of turning edge-on.
-      builder.add(fanGeometry(detail), trs(0, HEAD_TOP_Y - 0.06, 0.11, -1.02, 0, 0, 1, 1, 1), PART.hair);
+      builder.add(fanGeometry(detail), trs(0, HEAD_TOP_Y - 0.06, 0.11, -1.02, 0, 0, 1, 1, 1), PART.hair, acrossFan);
       const cord = new THREE.TorusGeometry(0.085, 0.03, 8, Math.max(16, detail));
       builder.add(cord, aim(0, HEAD_TOP_Y - 0.02, 0.05, 0, 1, 0.45, 1.2, 0.85, 1), PART.accent);
       break;
@@ -396,6 +422,7 @@ function addTopknot(builder: MeshBuilder, style: TopknotStyle, segments: number)
           ball(detail),
           trs(side * 0.235, HEAD_CENTER_Y + 0.235, -0.02, 0, 0, 0, 0.14, 0.14, 0.14),
           PART.hair,
+          overBun,
         );
         const cord = new THREE.TorusGeometry(0.075, 0.026, 8, Math.max(14, detail));
         // The cord rings the root of the bun, so its axis points out along the bun.
@@ -406,7 +433,7 @@ function addTopknot(builder: MeshBuilder, style: TopknotStyle, segments: number)
     case "loop": {
       // An upright ring: the hole reads from the front and the back.
       const ring = new THREE.TorusGeometry(0.165, 0.064, 10, Math.max(20, detail * 2));
-      builder.add(ring, trs(0, HEAD_TOP_Y + 0.15, -0.01, 0, 0, 0, 1, 1, 1), PART.hair);
+      builder.add(ring, trs(0, HEAD_TOP_Y + 0.15, -0.01, 0, 0, 0, 1, 1, 1), PART.hair, alongRing);
       builder.add(ball(detail), trs(0, HEAD_TOP_Y - 0.005, -0.01, 0, 0, 0, 0.09, 0.06, 0.09), PART.accent);
       break;
     }
@@ -433,6 +460,106 @@ function addEyes(builder: MeshBuilder, segments: number): void {
   }
 }
 
+// ── baked shape data ─────────────────────────────────────────────────────────
+
+/** [centre height, half height, thickness] of the raised bands of each belt pattern. */
+const BANDS: Record<BeltPattern, readonly (readonly [number, number, number])[]> = {
+  plain: [[BELT_Y, 0.13, 0.042]],
+  stripe: [[BELT_Y, 0.13, 0.04]],
+  double: [
+    [BELT_Y + 0.115, 0.05, 0.04],
+    [BELT_Y - 0.115, 0.05, 0.04],
+  ],
+  knot: [[BELT_Y, 0.11, 0.04]],
+};
+
+/** [x, y, z, radius] of balls standing in for each topknot (occlusion only). */
+const KNOT_BALLS: Record<TopknotStyle, readonly (readonly [number, number, number, number])[]> = {
+  bun: [[0, HEAD_TOP_Y + 0.105, -0.02, 0.155]],
+  fan: [[0, HEAD_TOP_Y + 0.05, -0.08, 0.13]],
+  twin: [
+    [-0.235, HEAD_CENTER_Y + 0.235, -0.02, 0.14],
+    [0.235, HEAD_CENTER_Y + 0.235, -0.02, 0.14],
+  ],
+  loop: [[0, HEAD_TOP_Y + 0.02, -0.01, 0.09]],
+};
+
+/** Roughly the signed distance to the bare body (exact on the surface). */
+function bodyDistance(x: number, y: number, z: number): number {
+  const r = Math.hypot(x, y, z);
+  return r - bodyRadius(r > 1e-6 ? Math.acos(Math.min(1, Math.max(-1, y / r))) : 0);
+}
+
+/** Distances (world units) and weights of the occlusion probes along the normal. */
+const AO_PROBES = [
+  [0.02, 1],
+  [0.05, 0.8],
+  [0.1, 0.6],
+  [0.18, 0.45],
+  [0.3, 0.3],
+] as const;
+const THICKNESS_STEP = 0.05;
+
+/**
+ * Three floats per vertex, all smooth functions of the rest shape:
+ *   x: ambient occlusion (1 = open): the neck, the belt's edges, under the topknot,
+ *      and the underside that sits on the clay stay dark
+ *   y: on the body, how much liquid lies behind the surface, world units; on the hair,
+ *      the strand (see `Strand`); 0 on cloth and eyes
+ *   z: how freely this spot bounces: the belly most, the head and the foot not at all
+ */
+function bakeShape(
+  builder: MeshBuilder,
+  style: Pick<PlayerStyle, "topknot" | "beltPattern">,
+): Float32Array {
+  const { positions, normals, parts, strands, vertexCount } = builder;
+  const bands = BANDS[style.beltPattern];
+  const balls = KNOT_BALLS[style.topknot];
+  const out = new Float32Array(vertexCount * 3);
+
+  for (let i = 0; i < vertexCount; i++) {
+    const [px, py, pz] = [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]];
+    const [nx, ny, nz] = [normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]];
+    const isBody = parts[i] === PART.body;
+
+    let blocked = 0;
+    let weight = 0;
+    for (const [h, w] of AO_PROBES) {
+      const x = px + nx * h;
+      const y = py + ny * h;
+      const z = pz + nz * h;
+      const body = bodyDistance(x, y, z);
+      let distance = Math.min(body, y + BODY_RADIUS);
+      if (isBody) {
+        for (const [centre, half, lift] of bands) {
+          distance = Math.min(distance, Math.max(body - lift, Math.abs(y - centre) - half));
+        }
+        for (const [bx, by, bz, r] of balls) {
+          distance = Math.min(distance, Math.hypot(x - bx, y - by, z - bz) - r);
+        }
+      }
+      blocked += w * Math.min(1, Math.max(0, (h - distance) / h));
+      weight += w;
+    }
+    out[i * 3] = Math.max(0, 1 - (1.1 * blocked) / weight);
+
+    if (isBody) {
+      let depth = THICKNESS_STEP;
+      while (depth < 1.2 && bodyDistance(px - nx * depth, py - ny * depth, pz - nz * depth) < 0) {
+        depth += THICKNESS_STEP;
+      }
+      out[i * 3 + 1] = Math.min(1, depth);
+    } else {
+      out[i * 3 + 1] = strands[i];
+    }
+
+    const up = Math.min(1, Math.max(0, (py + BODY_RADIUS) / 0.45));
+    const down = Math.min(1, Math.max(0, (0.42 - py) / 0.4));
+    out[i * 3 + 2] = up * up * (3 - 2 * up) * (down * down * (3 - 2 * down));
+  }
+  return out;
+}
+
 // ── public ───────────────────────────────────────────────────────────────────
 
 /**
@@ -451,5 +578,5 @@ export function buildCharacterGeometry(
   addBelt(builder, style.beltPattern, segments);
   addTopknot(builder, style.topknot, segments);
   addBody(builder, segments);
-  return builder.build();
+  return builder.build(bakeShape(builder, style));
 }

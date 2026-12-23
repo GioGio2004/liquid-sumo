@@ -67,8 +67,21 @@ const AMP_JIGGLE = 0.11;
 const JIGGLE_DECAY = 0.17;
 const FLASH_DECAY = 0.09;
 
-const RIM_BASE = 0.55;
-const RIM_DASH = 1.1;
+/** Belly bounce: slower and looser than the rest of the body. */
+const BELLY_OMEGA = 17;
+const BELLY_ZETA = 0.2;
+const BELLY_GAIN = 0.045;
+const BELLY_MAX = 0.1;
+/** Share of the body's sway the belly adds on top. */
+const BELLY_SWAY = 0.4;
+
+/** Shock ripple over the skin after an impact: amplitude at strength 1, lifetime. */
+const RIPPLE_AMP = 0.05;
+const RIPPLE_DECAY = 3.4;
+const RIPPLE_SECONDS = 1.6;
+
+const RIM_BASE = 0.35;
+const RIM_DASH = 1;
 const RIM_INVULNERABLE = 0.55;
 const RIM_BRACE = 0.2;
 
@@ -184,6 +197,14 @@ export type Pose = {
   /** World-space sway of the top of the body. */
   swayX: Spring;
   swayZ: Spring;
+  /** Vertical bounce of the belly. */
+  bellyY: Spring;
+  /** Previous vertical velocity, to turn landings into belly bounce. */
+  pvy: number;
+  /** World-space direction (unit) the latest shock ripple started from. */
+  rippleX: number;
+  rippleY: number;
+  rippleZ: number;
   /** 0..1 wobble energy from recent hits and landings. */
   jiggle: number;
   /** 0..1 blends. */
@@ -206,6 +227,12 @@ export type Pose = {
   /** Sway of the top of the body in local space. */
   swayLocalX: number;
   swayLocalZ: number;
+  /** Local-space bounce of the belly. */
+  belly: Float32Array;
+  /** Shock ripple: local-space origin (unit xyz) and amplitude. */
+  ripple: Float32Array;
+  /** Seconds since the shock ripple started. */
+  rippleAge: number;
   rim: number;
   opacity: number;
   beltGlow: number;
@@ -236,6 +263,11 @@ export function createPose(seed = 0): Pose {
     hitNz: 1,
     swayX: { x: 0, v: 0 },
     swayZ: { x: 0, v: 0 },
+    bellyY: { x: 0, v: 0 },
+    pvy: 0,
+    rippleX: 0,
+    rippleY: 0,
+    rippleZ: 1,
     jiggle: 0,
     ground: 1,
     edge: 0,
@@ -248,6 +280,9 @@ export function createPose(seed = 0): Pose {
     shift: 0,
     swayLocalX: 0,
     swayLocalZ: 0,
+    belly: new Float32Array(3),
+    ripple: new Float32Array([0, 0, 1, 0]),
+    rippleAge: RIPPLE_SECONDS,
     rim: RIM_BASE,
     opacity: 1,
     beltGlow: 0,
@@ -267,6 +302,8 @@ export function resetPose(pose: Pose): void {
   pose.hit.x = pose.hit.v = 0;
   pose.swayX.x = pose.swayX.v = 0;
   pose.swayZ.x = pose.swayZ.v = 0;
+  pose.bellyY.x = pose.bellyY.v = 0;
+  pose.pvy = 0;
   pose.jiggle = 0;
   pose.ground = 1;
   pose.edge = 0;
@@ -277,6 +314,9 @@ export function resetPose(pose: Pose): void {
   pose.deform[0] = pose.deform[4] = pose.deform[8] = 1;
   pose.shift = 0;
   pose.swayLocalX = pose.swayLocalZ = 0;
+  pose.belly.fill(0);
+  pose.ripple[3] = 0;
+  pose.rippleAge = RIPPLE_SECONDS;
   pose.rim = RIM_BASE;
   pose.opacity = 1;
   pose.beltGlow = 0;
@@ -321,6 +361,7 @@ export function stepPose(
     pose.svz = vz;
     pose.pvx = vx;
     pose.pvz = vz;
+    pose.pvy = vy;
     pose.ground = grounded ? 1 : 0;
     pose.opacity = invulnerable ? 0.6 : 1;
   } else {
@@ -353,6 +394,12 @@ export function stepPose(
     pose.swayX.x *= s;
     pose.swayZ.x *= s;
   }
+
+  // ── belly: hangs back when the body stops or drops, then bounces ────────
+  if (!reduceMotion) pose.bellyY.v -= clamp(vy - pose.pvy, -14, 14) * BELLY_GAIN * BELLY_OMEGA;
+  pose.pvy = vy;
+  stepSpring(pose.bellyY, 0, BELLY_OMEGA, BELLY_ZETA, dt);
+  pose.bellyY.x = clamp(pose.bellyY.x, -BELLY_MAX, BELLY_MAX);
 
   // ── vertical squash: brace flattens, idle breathes, landings kick it ────
   let squashTarget = 0;
@@ -421,6 +468,19 @@ export function stepPose(
 
   pose.swayLocalX = (pose.swayX.x * cos - pose.swayZ.x * sin) * motion;
   pose.swayLocalZ = (pose.swayX.x * sin + pose.swayZ.x * cos) * motion;
+  pose.belly[0] = pose.swayLocalX * BELLY_SWAY;
+  pose.belly[1] = pose.bellyY.x * motion;
+  pose.belly[2] = pose.swayLocalZ * BELLY_SWAY;
+
+  // ── shock ripple: stays where it hit, whichever way the body turns ──────
+  pose.rippleAge += dt;
+  if (pose.rippleAge >= RIPPLE_SECONDS) {
+    pose.rippleAge = RIPPLE_SECONDS;
+    pose.ripple[3] = 0;
+  }
+  pose.ripple[0] = pose.rippleX * cos - pose.rippleZ * sin;
+  pose.ripple[1] = pose.rippleY;
+  pose.ripple[2] = pose.rippleX * sin + pose.rippleZ * cos;
 
   const calm = idle ? AMP_IDLE : AMP_BASE;
   pose.amp = (calm + AMP_EDGE * pose.edge + AMP_JIGGLE * pose.jiggle) * motion * (1 - 0.45 * pose.brace);
@@ -449,6 +509,19 @@ export function stepPose(
   }
 }
 
+/** Start a shock ripple at the world-space direction (x, y, z) from the body's centre. */
+function startRipple(pose: Pose, x: number, y: number, z: number, strength: number): void {
+  // A weak shock does not wipe out a big one that is still running.
+  const running = pose.ripple[3] * Math.exp(-RIPPLE_DECAY * pose.rippleAge);
+  const amplitude = RIPPLE_AMP * strength;
+  if (amplitude < running) return;
+  pose.rippleX = x;
+  pose.rippleY = y;
+  pose.rippleZ = z;
+  pose.ripple[3] = amplitude;
+  pose.rippleAge = 0;
+}
+
 // ── event kicks ──────────────────────────────────────────────────────────────
 
 /**
@@ -475,6 +548,7 @@ export function kickHit(
   const give = (braced ? 0.4 : 1) * (reduceMotion ? REDUCED_MOTION : 1);
   pose.hit.v -= (4.5 + 13 * s) * give;
   pose.jiggle = Math.min(1, pose.jiggle + (0.3 + 0.7 * s) * give);
+  startRipple(pose, -pose.hitNx, -pose.hitNy, -pose.hitNz, (0.35 + 0.65 * s) * give);
   if (!reduceMotion) {
     pose.flash = Math.max(pose.flash, (0.25 + 0.75 * s) * (braced ? 0.5 : 1));
     pose.swayX.v += pose.hitNx * SWAY_HIT * s * give;
@@ -487,6 +561,7 @@ export function kickLand(pose: Pose, speed: number, reduceMotion: boolean): void
   const scale = reduceMotion ? REDUCED_MOTION : 1;
   pose.squash.v -= clamp(speed * 1.6, 5, 24) * scale;
   pose.jiggle = Math.min(1, pose.jiggle + 0.55 * scale);
+  startRipple(pose, 0, -1, 0, clamp(speed / 14, 0.3, 1) * scale);
 }
 
 /** Dash launch: a small shiver on top of the stretch. */

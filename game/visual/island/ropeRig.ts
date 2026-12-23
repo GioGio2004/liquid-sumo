@@ -8,7 +8,8 @@ import { hash01 } from "../../math";
 import { CrumbleField } from "./crumbleField";
 import { createCrumbleItems, type CrumbleItems } from "./crumbleItems";
 import { ISLAND_COLORS } from "./palette";
-import { createBaleGeometry } from "./ropeGeometry";
+import { STRAND_TWIST, createBaleGeometry } from "./ropeGeometry";
+import { applySurface, type SurfaceTextures } from "./surfaceMaterial";
 
 const TAU = Math.PI * 2;
 
@@ -26,6 +27,8 @@ export type RopeRigOptions = {
   arenaRadius?: number;
   lowDetail: boolean;
   castShadow: boolean;
+  /** Straw textures; shared, not owned. Plain straw colours without them. */
+  textures?: SurfaceTextures;
 };
 
 const _matrix = new THREE.Matrix4();
@@ -96,7 +99,12 @@ export class RopeRingRig {
   private readonly material: THREE.MeshStandardMaterial;
   private readonly field: CrumbleField;
 
-  constructor({ arenaRadius = gameConfig.arena.radius, lowDetail, castShadow }: RopeRigOptions) {
+  constructor({
+    arenaRadius = gameConfig.arena.radius,
+    lowDetail,
+    castShadow,
+    textures,
+  }: RopeRigOptions) {
     this.radius = arenaRadius - ROPE_INSET;
     const count = baleCountFor(this.radius);
     const length = (TAU * this.radius) / count - BALE_GAP;
@@ -108,6 +116,16 @@ export class RopeRingRig {
       roughness: 0.85,
       metalness: 0,
       vertexColors: true,
+    });
+    applySurface(this.material, textures, {
+      mapping: "wrap",
+      repeat: 1.3,
+      balance: [1.75, 2.18, 3.55],
+      contrast: 0.85,
+      relief: 1.1,
+      roughness: [0.95, 0.62],
+      // The fibres follow the painted strands.
+      twist: STRAND_TWIST / ((lowDetail ? 2 : 3) * length),
     });
 
     const mesh = new THREE.InstancedMesh(this.geometry, this.material, count);

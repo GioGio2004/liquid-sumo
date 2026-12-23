@@ -3,6 +3,7 @@
 import { useEffect, useMemo, type JSX } from "react";
 import { useFrame } from "@react-three/fiber";
 import { useGameEvent, useGameSettings, useRuntime } from "../../hooks";
+import { useGameTextures } from "../useGameTextures";
 import { RopeRingRig } from "./ropeRig";
 
 /** Longest frame the crumble animation will advance in one go (matches the physics clamp). */
@@ -21,7 +22,16 @@ export function RopeRing(): JSX.Element {
 
   const lowDetail = qualityLevel === "low";
   const castShadow = quality.shadows;
-  const rig = useMemo(() => new RopeRingRig({ lowDetail, castShadow }), [lowDetail, castShadow]);
+  const { strawColor, strawDetail } = useGameTextures();
+  const rig = useMemo(
+    () =>
+      new RopeRingRig({
+        lowDetail,
+        castShadow,
+        textures: { color: strawColor, detail: strawDetail },
+      }),
+    [lowDetail, castShadow, strawColor, strawDetail],
+  );
   // Freed GPU resources are simply re-uploaded if StrictMode replays this effect.
   useEffect(() => () => rig.dispose(), [rig]);
 

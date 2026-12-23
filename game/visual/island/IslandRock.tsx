@@ -1,9 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, type JSX } from "react";
+import * as THREE from "three";
 import { gameConfig } from "../../config";
 import { useGameSettings } from "../../hooks";
+import { useGameTextures } from "../useGameTextures";
 import { createRockGeometry } from "./rockGeometry";
+import { applySurface } from "./surfaceMaterial";
 
 const { arena } = gameConfig;
 
@@ -42,12 +45,30 @@ export function IslandRock(): JSX.Element {
       }),
     [lowDetail],
   );
-  // Geometries made in useMemo are not disposed by R3F.
+  const { rockColor, rockDetail } = useGameTextures();
+  const material = useMemo(() => {
+    const rock = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.95,
+      metalness: 0,
+    });
+    applySurface(
+      rock,
+      { color: rockColor, detail: rockDetail },
+      {
+        mapping: "planar",
+        repeat: 0.3,
+        balance: [1.94, 2.02, 2.18],
+        contrast: 1,
+        relief: 1,
+        roughness: [1, 0.72],
+      },
+    );
+    return rock;
+  }, [rockColor, rockDetail]);
+  // Objects made in useMemo are not disposed by R3F.
   useEffect(() => () => geometry.dispose(), [geometry]);
+  useEffect(() => () => material.dispose(), [material]);
 
-  return (
-    <mesh name="island-rock" geometry={geometry}>
-      <meshStandardMaterial vertexColors roughness={0.95} metalness={0} />
-    </mesh>
-  );
+  return <mesh name="island-rock" geometry={geometry} material={material} />;
 }

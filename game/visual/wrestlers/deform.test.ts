@@ -249,6 +249,56 @@ describe("stepPose", () => {
     expect(braced.jiggle).toBeLessThan(free.jiggle);
   });
 
+  it("sends a ripple out from the point of impact that dies away", () => {
+    const pose = createPose();
+    const w = wrestler();
+    run(pose, w, 0.1);
+    expect(pose.ripple[3]).toBe(0);
+
+    // Pushed towards +X, so the blow landed on the -X side.
+    kickHit(pose, 1, 0, 0, 0.8, false, false);
+    expect(pose.ripple[3]).toBeGreaterThan(0.02);
+    expect(pose.rippleAge).toBe(0);
+    stepPose(pose, w, false, DT, false);
+    expect(pose.ripple[0]).toBeCloseTo(-1, 5);
+    expect(pose.ripple[2]).toBeCloseTo(0, 5);
+
+    // A light touch right after does not cut the big ripple short.
+    const amplitude = pose.ripple[3];
+    kickHit(pose, 0, 0, 1, 0.01, true, false);
+    expect(pose.ripple[3]).toBe(amplitude);
+
+    run(pose, w, 2);
+    expect(pose.ripple[3]).toBe(0);
+  });
+
+  it("keeps a ripple where it started while the body turns", () => {
+    const pose = createPose();
+    run(pose, wrestler(), 0.1);
+    kickHit(pose, 1, 0, 0, 1, false, false);
+    run(pose, wrestler({ facing: Math.PI / 2 }), 1);
+    // Facing +X now: the world's -X side is behind the wrestler.
+    expect(pose.ripple[2]).toBeLessThan(-0.95);
+    expect(Math.hypot(pose.ripple[0], pose.ripple[1], pose.ripple[2])).toBeCloseTo(1, 5);
+  });
+
+  it("bounces the belly on landing, but never far, and not with reduce-motion", () => {
+    const peak = (reduceMotion: boolean) => {
+      const pose = createPose();
+      run(pose, wrestler({ vy: -12, y: 2, grounded: false }), 0.2, reduceMotion);
+      let largest = 0;
+      for (let i = 0; i < 120; i++) {
+        stepPose(pose, wrestler(), false, DT, reduceMotion);
+        largest = Math.max(largest, Math.abs(pose.belly[1]));
+      }
+      expect(Math.abs(pose.belly[1])).toBeLessThan(0.005);
+      return largest;
+    };
+    expect(peak(false)).toBeGreaterThan(0.02);
+    expect(peak(false)).toBeLessThan(0.101); // BELLY_MAX, stored as a 32-bit float
+    expect(peak(true)).toBeLessThan(0.005);
+  });
+
   it("sways the top against accelerations and comes back to rest", () => {
     const pose = createPose(1);
     run(pose, wrestler(), 0.1);

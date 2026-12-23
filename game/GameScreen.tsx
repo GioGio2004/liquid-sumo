@@ -16,6 +16,7 @@ import { Wrestlers } from "./visual/wrestlers/Wrestlers";
 import { Island } from "./visual/island/Island";
 import { Backdrop } from "./visual/backdrop/Backdrop";
 import { Lights } from "./visual/backdrop/Lights";
+import { Reflections } from "./visual/backdrop/Reflections";
 import { Splashes } from "./visual/fx/Splashes";
 import { PostFx } from "./visual/PostFx";
 import { CameraDirector } from "./camera/CameraDirector";
@@ -124,13 +125,19 @@ export default function GameScreen({
             onFallback={() => setDprDrop(maxDpr - 1)}
           />
           <Lights />
+          <Reflections />
           <Backdrop />
-          <Island />
+          {/* The island and the wrestlers wait for their textures. */}
+          <Suspense fallback={null}>
+            <Island />
+          </Suspense>
           {/* Rapier's wasm initialises asynchronously; the scenery shows meanwhile. */}
           <Suspense fallback={null}>
             <PhysicsWorld debug={debug} />
           </Suspense>
-          <Wrestlers />
+          <Suspense fallback={null}>
+            <Wrestlers />
+          </Suspense>
           <Splashes />
           <CameraDirector />
           <PostFx enabled={settings.quality.postProcessing} />

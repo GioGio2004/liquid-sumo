@@ -19,9 +19,15 @@ export type BaleGeometryOptions = {
 /** How far the strands stand proud of the bale, as a fraction of its radius. */
 const STRAND_RELIEF = 0.06;
 /** Turns the strands make along one bale. */
-const STRAND_TWIST = 1.25;
+export const STRAND_TWIST = 1.25;
 /** Bindings sit this far from the middle, as a fraction of the length. */
 const BINDING_OFFSET = 0.27;
+
+/** `aWrap`: 0 on the straw (fibres run along the bale), 1 on the bindings (around it). */
+function setWrap(geometry: THREE.BufferGeometry, wrap: 0 | 1): void {
+  const values = new Float32Array(geometry.attributes.position.count).fill(wrap);
+  geometry.setAttribute("aWrap", new THREE.BufferAttribute(values, 1));
+}
 
 function paint(geometry: THREE.BufferGeometry, color: THREE.Color): void {
   const count = geometry.attributes.position.count;
@@ -71,6 +77,7 @@ function createBaleBody(
     colors[i * 3 + 2] = dark.b + (light.b - dark.b) * t;
   }
   body.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  setWrap(body, 0);
   return body;
 }
 
@@ -84,10 +91,11 @@ function createBinding(x: number, radius: number, lowDetail: boolean): THREE.Buf
   binding.rotateY(Math.PI / 2); // torus axis Z → X: it wraps around the bale
   binding.translate(x, 0, 0);
   paint(binding, new THREE.Color(ISLAND_COLORS.strawBinding));
+  setWrap(binding, 1);
   return binding;
 }
 
-/** A bale centred on the origin, lying along X. Indexed; attributes: position, normal, color. */
+/** A bale centred on the origin, lying along X. Indexed; attributes: position, normal, color, aWrap. */
 export function createBaleGeometry(options: BaleGeometryOptions): THREE.BufferGeometry {
   const { length, radius, lowDetail } = options;
   const parts = [
